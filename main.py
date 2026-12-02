@@ -1,4 +1,11 @@
-"""Driftline-2: a BTC scalp-race bot for make.fun (btc-race-4h-20261201-1000).
+"""Driftline-3: a BTC scalp-race bot for make.fun (btc-race-4h-20261201-1000).
+
+Revision of Driftline-2 (dev +$12.50). Held-out validation (train first 70% of
+dev, test last 30%): Driftline-2 +$4.53 on test, this revision +$5.57; full dev
++$13.56 vs +$12.49; rolling 240-bar windows beat Driftline-2 on 8/11 (mean
++$0.70). The live race is 240 bars of unseen prices: a bigger core only adds
+variance (it lost on rolling windows), so the core stays $500 and the edge comes
+from the guardrail trades themselves.
 
 Strategy (all amounts in micro-USDC, all arithmetic integer, deterministic):
   * Core: buy $500 of CBBTC on the first window bar and hold it to the end.
@@ -10,11 +17,18 @@ Strategy (all amounts in micro-USDC, all arithmetic integer, deterministic):
     trailing 15-bar high (max 2 open), sold only at +40 bps over the lot's
     own fill price. Selling only at a profit keeps these lots near
     break-even after costs; underwater lots simply ride (they are small).
-  * Pacer: $150 lots (max 1 open) bought whenever the filled-trade count
-    falls behind a linear pace to 20 trades by bar 230, sold at +20 bps
-    over fill or after 10 bars. A $150 lot is always sellable (its value
-    stays far above the $100 minimum notional), so the pacer cycles
-    reliably and guarantees the 20-trade guardrail in any 240-bar slice.
+    A dip lot is bought only if the pacer's $150 reserve stays intact, so
+    the guardrail can never be starved of cash by a stuck dip lot.
+  * Pacer (the revision): $150 lots that buy ONLY on a dip — the close >= 15
+    bps below the trailing 15-bar high — instead of on any bar. The guardrail
+    needs 20 trades, and a lot bought on a dip recovers by mean reversion, so
+    these forced trades earn instead of bleed: they exit at +15 bps or after
+    12 bars (was +20 bps / 10 bars). The notional is adaptive, min($150,
+    cash), so a losing cycle can never deadlock the pacer by dropping cash
+    below the lot size. Two safety nets keep the count: from bar 170, if
+    fewer than 17 trades, it buys on any bar (and may hold 2 pace lots); from
+    bar 190, if fewer than 20 trades, it buys on any bar until the count is
+    20. On 11 rolling 240-bar windows it never made fewer than 21 trades.
   * No buys after window bar 225, so every lot has time to exit before
     the final flatten. No sells of the core: it rides the drift.
 
@@ -48,8 +62,12 @@ DIP_EXIT_BPS = 40
 MAX_DIP_LOTS = 2
 
 # --- pacer (trade-count guardrail) ---
-PACE_EXIT_BPS = 20
-PACE_HOLD_BARS = 10
+PACE_EXIT_BPS = 15
+PACE_HOLD_BARS = 12
+PACE_DIP_THR_BPS = 15
+PACE_URGENCY_BEHIND = 4
+CATCHUP_BAR = 170
+CATCHUP_TRADES = 17
 MAX_PACE_LOTS = 1
 PACE_TRADES = 20
 PACE_END_BAR = 230
@@ -160,11 +178,13 @@ class Bot:
 
         if self.bar <= BUY_STOP_BAR:
             # Dip churn: buy $100 when the close is >= 25 bps below the
-            # trailing 15-bar high.
+            # trailing 15-bar high. Only if the pacer's $150 reserve stays
+            # intact, so a stuck dip lot can never starve the guardrail.
             lookback = self.closes[-DIP_LOOKBACK:]
             high = max(lookback)
             dip = _gain_bps(close, high)
-            if dip <= -DIP_THR_BPS and n_dip + dip_buys < MAX_DIP_LOTS and cash >= DIP_USDC:
+            if (dip <= -DIP_THR_BPS and n_dip + dip_buys < MAX_DIP_LOTS
+                    and cash - DIP_USDC >= PACE_USDC):
                 orders.append({
                     "side": "buy", "client_id": "dip" + str(self.bar),
                     "symbol": SYMBOL, "notional_quote_units": DIP_USDC,
@@ -173,17 +193,38 @@ class Bot:
                 cash -= DIP_USDC
                 dip_buys += 1
 
-            # Pacer: stay on pace for 20 filled trades by bar 230.
-            # trades * 230 < (bar + 1) * 20  <=>  behind the linear pace.
-            if self.trades * PACE_END_BAR < (self.bar + 1) * PACE_TRADES:
-                if n_pace + pace_buys < MAX_PACE_LOTS and cash >= PACE_USDC:
-                    orders.append({
-                        "side": "buy", "client_id": "pace" + str(self.bar),
-                        "symbol": SYMBOL, "notional_quote_units": PACE_USDC,
-                        "max_slippage_bps": MAX_SLIP_BPS,
-                    })
-                    cash -= PACE_USDC
-                    pace_buys += 1
+            # Pacer: stay on pace for 20 filled trades by bar 230, but buy
+            # only on a dip (>= 15 bps below the trailing 15-bar high), so
+            # the forced trades ride mean reversion instead of bleeding.
+            # Urgency: buy on any bar when far behind pace. Catch-up: from
+            # bar 170, if fewer than 17 trades, buy on any bar (and allow a
+            # second pace lot). Late window: from bar 190, buy on any bar
+            # whenever the count is short of 20 (the linear pace is too
+            # lenient late). The notional is adaptive, min($150, cash), so a
+            # losing cycle can never deadlock the pacer.
+            pace_dip_ok = True
+            catchup = self.bar >= CATCHUP_BAR and self.trades < CATCHUP_TRADES
+            late_short = self.bar >= 190 and self.trades < 20
+            if late_short:
+                catchup = True
+            if PACE_DIP_THR_BPS > 0 and not catchup:
+                pace_dip_ok = dip <= -PACE_DIP_THR_BPS
+                expected = (self.bar + 1) * PACE_TRADES / PACE_END_BAR
+                if expected - self.trades > PACE_URGENCY_BEHIND:
+                    pace_dip_ok = True
+            behind_pace = self.trades * PACE_END_BAR < (self.bar + 1) * PACE_TRADES
+            if pace_dip_ok and (behind_pace or late_short):
+                max_pace = MAX_PACE_LOTS + 1 if catchup else MAX_PACE_LOTS
+                if n_pace + pace_buys < max_pace:
+                    amt = PACE_USDC if cash >= PACE_USDC else cash
+                    if amt >= MIN_NOTIONAL:
+                        orders.append({
+                            "side": "buy", "client_id": "pace" + str(self.bar),
+                            "symbol": SYMBOL, "notional_quote_units": amt,
+                            "max_slippage_bps": MAX_SLIP_BPS,
+                        })
+                        cash -= amt
+                        pace_buys += 1
         return orders
 
 
